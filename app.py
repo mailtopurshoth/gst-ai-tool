@@ -16,6 +16,18 @@ with st.sidebar:
     return_period = st.text_input("Return Period (MMYYYY / FY)", value="122026")
     st.info("💡 AI maps your Tally/Excel columns automatically. Python handles 100% exact GST math & schema rules.")
 
+# Safe Number Converter (Handles NaT, NaN, Blank, Text, Currency symbols)
+def safe_float(val, default=0.0):
+    if val is None or pd.isna(val):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = re.sub(r"[^\d.\-]", "", str(val).strip())
+    try:
+        return float(s) if s else default
+    except ValueError:
+        return default
+
 # Strict GSTIN Validator
 def validate_gstin(gstin):
     if not isinstance(gstin, str):
@@ -23,13 +35,16 @@ def validate_gstin(gstin):
     pattern = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$"
     return bool(re.match(pattern, gstin.strip().upper()))
 
-# AI Smart Column Mapper
-def ai_map_columns(df_columns, key, mode="sales"):
+# AI Smart Column Mapper with Sample Values
+def ai_map_columns(df, key):
     client = genai.Client(api_key=key)
+    sample = df.dropna(how="all").head(2).astype(str).to_dict(orient="records")
     prompt = f"""
-    Map these Excel columns: {list(df_columns)} 
-    to standard GST keys: ['gstin', 'party_name', 'inv_no', 'inv_date', 'pos', 'taxable_val', 'rate', 'igst', 'cgst', 'sgst', 'cess', 'hsn', 'qty', 'uqc'].
-    Return ONLY valid JSON dictionary mapping standard_key -> original_column_name. If missing, map to null.
+    Columns: {list(df.columns)}
+    Sample rows: {sample}
+    Map these columns to standard GST keys: ['gstin', 'party_name', 'inv_no', 'inv_date', 'pos', 'taxable_val', 'rate', 'igst', 'cgst', 'sgst', 'cess', 'hsn', 'qty'].
+    Important: Do NOT map date columns to 'rate' or 'taxable_val'. If 'rate' column is missing, map 'rate' to null.
+    Return ONLY valid JSON dictionary mapping standard_key -> original_column_name (or null).
     """
     response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
     text = response.text.replace("```json", "").replace("```", "").strip()
@@ -61,34 +76,53 @@ with tab1:
             st.error("Please enter a valid Gemini API Key and 15-digit Business GSTIN in the sidebar!")
         else:
             df = pd.read_excel(sales_file) if sales_file.name.endswith("xlsx") else pd.read_csv(sales_file)
+            df = df.dropna(how="all")
             with st.spinner("AI mapping columns & running zero-error GST checks..."):
                 try:
-                    col_map = ai_map_columns(df.columns, api_key)
+                    col_map = ai_map_columns(df, api_key)
+                    with st.expander("🔍 View AI Column Mapping"):
+                        st.json(col_map)
+
                     errors, b2b_list, b2cl_list, b2cs_list, hsn_list = [], [], [], [], []
                     sup_state = own_gstin[:2]
 
                     for idx, row in df.iterrows():
                         r_num = idx + 2
-                        gstin = str(row.get(col_map.get("gstin"), "")).strip().upper()
-                        inv_no = str(row.get(col_map.get("inv_no"), "")).strip()
-                        inv_dt = str(row.get(col_map.get("inv_date"), "")).strip()[:10]
-                        pos_raw = str(row.get(col_map.get("pos"), "")).strip()
-                        txval = round(float(row.get(col_map.get("taxable_val"), 0) or 0), 2)
-                        rt = float(row.get(col_map.get("rate"), 0) or 0)
-                        igst = round(float(row.get(col_map.get("igst"), 0) or 0), 2)
-                        cgst = round(float(row.get(col_map.get("cgst"), 0) or 0), 2)
-                        sgst = round(float(row.get(col_map.get("sgst"), 0) or 0), 2)
-                        hsn = str(row.get(col_map.get("hsn"), "9999")).strip()
-                        qty = float(row.get(col_map.get("qty"), 1) or 1)
+                        gstin_raw = row.get(col_map.get("gstin")) if col_map.get("gstin") else ""
+                        gstin = "" if pd.isna(gstin_raw) else str(gstin_raw).strip().upper()
+                        inv_raw = row.get(col_map.get("inv_no")) if col_map.get("inv_no") else ""
+                        inv_no = "" if pd.isna(inv_raw) else str(inv_raw).strip()
+                        dt_raw = row.get(col_map.get("inv_date")) if col_map.get("inv_date") else ""
+                        inv_dt = "" if pd.isna(dt_raw) else str(dt_raw).strip()[:10]
+                        pos_raw = str(row.get(col_map.get("pos"), "")).strip() if col_map.get("pos") else ""
 
-                        is_b2b = gstin not in ["", "NAN", "NONE", "URP"]
+                        txval = round(safe_float(row.get(col_map.get("taxable_val")) if col_map.get("taxable_val") else 0), 2)
+                        igst = round(safe_float(row.get(col_map.get("igst")) if col_map.get("igst") else 0), 2)
+                        cgst = round(safe_float(row.get(col_map.get("cgst")) if col_map.get("cgst") else 0), 2)
+                        sgst = round(safe_float(row.get(col_map.get("sgst")) if col_map.get("sgst") else 0), 2)
+                        actual_tax = round(igst + cgst + sgst, 2)
+
+                        # Auto-infer tax rate if rate column is missing in Excel
+                        if col_map.get("rate") and not pd.isna(row.get(col_map.get("rate"))):
+                            rt = safe_float(row.get(col_map.get("rate")))
+                        else:
+                            rt = round((actual_tax / txval) * 100, 2) if txval > 0 else 0.0
+
+                        hsn_raw = row.get(col_map.get("hsn")) if col_map.get("hsn") else "9999"
+                        hsn = "9999" if pd.isna(hsn_raw) else str(hsn_raw).strip()
+                        qty = safe_float(row.get(col_map.get("qty")) if col_map.get("qty") else 1, 1.0)
+
+                        # Skip total/summary rows with 0 taxable & 0 tax and no invoice number
+                        if txval == 0 and actual_tax == 0 and not inv_no:
+                            continue
+
+                        is_b2b = gstin not in ["", "NAN", "NONE", "URP", "UNREGISTERED"]
                         if is_b2b and not validate_gstin(gstin):
                             errors.append({"Row": r_num, "Invoice": inv_no, "Issue": f"Invalid Customer GSTIN: {gstin}"})
                             continue
 
-                        pos = gstin[:2] if is_b2b else (pos_raw[:2] if pos_raw[:2].isdigit() else sup_state)
+                        pos = gstin[:2] if is_b2b else (pos_raw[:2] if len(pos_raw) >= 2 and pos_raw[:2].isdigit() else sup_state)
                         expected_tax = round(txval * (rt / 100), 2)
-                        actual_tax = round(igst + cgst + sgst, 2)
 
                         if pos == sup_state and igst > 0:
                             errors.append({"Row": r_num, "Invoice": inv_no, "Issue": "Intra-state sale has IGST instead of CGST/SGST"})
@@ -165,34 +199,34 @@ with tab2:
         else:
             with st.spinner("Reconciling Purchases with GSTR-2B & computing GSTR-3B tables..."):
                 try:
-                    df_s = pd.read_excel(s_3b) if s_3b.name.endswith("xlsx") else pd.read_csv(s_3b)
-                    df_p = pd.read_excel(p_3b) if p_3b.name.endswith("xlsx") else pd.read_csv(p_3b)
+                    df_s = (pd.read_excel(s_3b) if s_3b.name.endswith("xlsx") else pd.read_csv(s_3b)).dropna(how="all")
+                    df_p = (pd.read_excel(p_3b) if p_3b.name.endswith("xlsx") else pd.read_csv(p_3b)).dropna(how="all")
                     
-                    map_s = ai_map_columns(df_s.columns, api_key)
-                    map_p = ai_map_columns(df_p.columns, api_key)
+                    map_s = ai_map_columns(df_s, api_key)
+                    map_p = ai_map_columns(df_p, api_key)
 
-                    out_tx = df_s[map_s["taxable_val"]].fillna(0).sum() if map_s.get("taxable_val") else 0
-                    out_igst = df_s[map_s["igst"]].fillna(0).sum() if map_s.get("igst") else 0
-                    out_cgst = df_s[map_s["cgst"]].fillna(0).sum() if map_s.get("cgst") else 0
-                    out_sgst = df_s[map_s["sgst"]].fillna(0).sum() if map_s.get("sgst") else 0
+                    out_tx = df_s[map_s["taxable_val"]].apply(safe_float).sum() if map_s.get("taxable_val") else 0
+                    out_igst = df_s[map_s["igst"]].apply(safe_float).sum() if map_s.get("igst") else 0
+                    out_cgst = df_s[map_s["cgst"]].apply(safe_float).sum() if map_s.get("cgst") else 0
+                    out_sgst = df_s[map_s["sgst"]].apply(safe_float).sum() if map_s.get("sgst") else 0
 
-                    in_igst = df_p[map_p["igst"]].fillna(0).sum() if map_p.get("igst") else 0
-                    in_cgst = df_p[map_p["cgst"]].fillna(0).sum() if map_p.get("cgst") else 0
-                    in_sgst = df_p[map_p["sgst"]].fillna(0).sum() if map_p.get("sgst") else 0
+                    in_igst = df_p[map_p["igst"]].apply(safe_float).sum() if map_p.get("igst") else 0
+                    in_cgst = df_p[map_p["cgst"]].apply(safe_float).sum() if map_p.get("cgst") else 0
+                    in_sgst = df_p[map_p["sgst"]].apply(safe_float).sum() if map_p.get("sgst") else 0
 
                     reco_df = pd.DataFrame({"Status": ["GSTR-2B file not uploaded - Showing Books ITC"]})
                     if g2b_file:
-                        df_2b = pd.read_excel(g2b_file) if g2b_file.name.endswith("xlsx") else pd.read_csv(g2b_file)
-                        map_2b = ai_map_columns(df_2b.columns, api_key)
+                        df_2b = (pd.read_excel(g2b_file) if g2b_file.name.endswith("xlsx") else pd.read_csv(g2b_file)).dropna(how="all")
+                        map_2b = ai_map_columns(df_2b, api_key)
                         p_clean = pd.DataFrame({
                             "GSTIN": df_p[map_p["gstin"]].astype(str).str.upper().str.strip(),
                             "Inv_No": df_p[map_p["inv_no"]].astype(str).str.upper().str.strip(),
-                            "Books_Tax": df_p[map_p["igst"]].fillna(0) + df_p[map_p["cgst"]].fillna(0) + df_p[map_p["sgst"]].fillna(0)
+                            "Books_Tax": df_p[map_p["igst"]].apply(safe_float) + df_p[map_p["cgst"]].apply(safe_float) + df_p[map_p["sgst"]].apply(safe_float)
                         })
                         b2_clean = pd.DataFrame({
                             "GSTIN": df_2b[map_2b["gstin"]].astype(str).str.upper().str.strip(),
                             "Inv_No": df_2b[map_2b["inv_no"]].astype(str).str.upper().str.strip(),
-                            "GSTR2B_Tax": df_2b[map_2b["igst"]].fillna(0) + df_2b[map_2b["cgst"]].fillna(0) + df_2b[map_2b["sgst"]].fillna(0)
+                            "GSTR2B_Tax": df_2b[map_2b["igst"]].apply(safe_float) + df_2b[map_2b["cgst"]].apply(safe_float) + df_2b[map_2b["sgst"]].apply(safe_float)
                         })
                         reco_df = pd.merge(p_clean, b2_clean, on=["GSTIN", "Inv_No"], how="outer").fillna(0)
                         reco_df["Diff"] = round(reco_df["Books_Tax"] - reco_df["GSTR2B_Tax"], 2)
