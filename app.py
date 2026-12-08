@@ -23,7 +23,7 @@ def validate_gstin(gstin):
     pattern = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$"
     return bool(re.match(pattern, gstin.strip().upper()))
 
-# AI Smart Column Mapper
+# AI Smart Column Mapper (Updated to gemini-3.5-flash-lite)
 def ai_map_columns(df_columns, key, mode="sales"):
     client = genai.Client(api_key=key)
     prompt = f"""
@@ -31,7 +31,7 @@ def ai_map_columns(df_columns, key, mode="sales"):
     to standard GST keys: ['gstin', 'party_name', 'inv_no', 'inv_date', 'pos', 'taxable_val', 'rate', 'igst', 'cgst', 'sgst', 'cess', 'hsn', 'qty', 'uqc'].
     Return ONLY valid JSON dictionary mapping standard_key -> original_column_name. If missing, map to null.
     """
-    response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+    response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
     text = response.text.replace("```json", "").replace("```", "").strip()
     return json.loads(text)
 
@@ -265,17 +265,4 @@ with tab4:
             {"Particulars": "5C. (+) Unadjusted Advances (Closing)", "Amount": unadj_adv_end},
             {"Particulars": "5G. (-) Unbilled Revenue (Closing)", "Amount": -unbilled_end},
             {"Particulars": "5H. (-) Unadjusted Advances (Opening)", "Amount": -unadj_adv_beg},
-            {"Particulars": "5O. Reconciled Annual Turnover", "Amount": reconciled_to},
-            {"Particulars": "5P. Turnover Declared in GSTR-9", "Amount": g9_declared_to},
-            {"Particulars": "5Q. Unreconciled Turnover Difference", "Amount": unreconciled_diff}
-        ])
-        st.dataframe(df_9c, use_container_width=True)
-        if unreconciled_diff == 0:
-            st.success("✅ Zero Unreconciled Difference! Ready for GSTR-9C Filing.")
-        else:
-            st.warning(f"⚠️ Unreconciled Difference of ₹{unreconciled_diff:,.2f} found — Reason must be disclosed in Table 6.")
-
-        g9c_json = {"gstin": own_gstin, "fp": return_period, "table5": {"aud_to": aud_to, "rec_to": reconciled_to, "g9_to": g9_declared_to, "unrec_diff": unreconciled_diff}}
-        c9c_a, c9c_b = st.columns(2)
-        c9c_a.download_button("📥 Download GSTR-9C JSON", json.dumps(g9c_json, indent=2), f"GSTR9C_{own_gstin}.json")
-        c9c_b.download_button("📥 Download GSTR-9C Reconciliation Excel", to_excel({"Table5_Reco": df_9c}), f"GSTR9C_Reco_{own_gstin}.xlsx")
+            {"Particulars": "5O. Reconciled Annual Turnover",
